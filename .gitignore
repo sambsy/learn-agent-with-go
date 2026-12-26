@@ -1,0 +1,16 @@
+# 本地真实密钥，严禁提交
+.env
+.env.local
+*.env.local
+
+# 编译产物与测试输出
+*.exe
+*.test
+*.out
+/bin/
+coverage.*
+
+# 编辑器 / 系统文件
+.DS_Store
+.idea/
+.vscode/
