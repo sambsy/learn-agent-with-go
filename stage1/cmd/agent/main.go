@@ -31,7 +31,7 @@ func main() {
 	maxContext := flag.Int("max-context", 4096, "上下文预算总 Token 上限")
 	outputReserve := flag.Int("output-reserve", 1024, "为输出预留的 Token 数")
 	enableSummary := flag.Bool("summary", true, "超出预算滑窗时是否压缩滚动摘要")
-	prompt := flag.String("prompt", "我想在 3 天内掌握 Go AI Agent 的多轮对话与结构化输出。", "struct 模式下的测试输入")
+	prompt := flag.String("prompt", "请帮我制定一个 3 天内上手 Go AI Agent 的多轮对话与结构化输出的学习计划。", "struct 模式下的测试输入")
 	flag.Parse()
 
 	// 优先读取当前目录 .env，否则回退读取仓库根目录 ../.env（避免重复拷贝密钥）。

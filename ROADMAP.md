@@ -1,8 +1,10 @@
-# 全局架构演进与面试知识图谱
+# 整体架构与学习路线
 
-## 1. 最终系统分层架构
+这份文档说明最终系统的分层方式、各阶段之间的关系，以及一些常见技术选型。
 
-完成 Stage 0 到 Stage 6 后，learn-agent-with-go 的逻辑分层如下：
+## 1. 系统分层
+
+完成 Stage 0 到 Stage 6 后，系统大致分成下面几层：
 
 ```mermaid
 flowchart TB
@@ -62,29 +64,33 @@ flowchart TB
     Eval -.-> RAG
 ```
 
-## 2. 为什么选择 Golang 手写底座？
+## 2. 为什么用 Go 手写底层
 
-| 维度 | Python 框架生态（LangGraph / CrewAI 等） | Go 自研底座（本项目） |
+Python 的 Agent 框架生态更成熟，原型开发也更快。这个项目选择用 Go 手写底层，主要是为了把平时被框架遮住的部分弄清楚：
+
+| 方面 | Python 框架 | Go 手写 |
 | :--- | :--- | :--- |
-| **学习价值** | 抽象层多，容易停留在“调 API”，面试被问底层容易卡壳 | 直面 HTTP/SSE、JSON Schema、状态机、超时取消与并发控制 |
-| **工程特性** | 生态丰富，原型极快，适合离线实验和算法调优 | 高并发 I/O、原生 `context` 取消传播、单二进制部署、低内存占用 |
-| **工具与协议** | SDK 更新快 | 非常适合写 Agent Runtime、MCP Server/Client、网关与编排层 |
-| **面试辨识度** | 简历同质化严重 | 能讲清“怎么控制并发 Tool 调用、怎么做流式中断、怎么做 Checkpoint 恢复” |
+| 学习过程 | 抽象层多，容易只停留在调用 API | 需要自己处理 HTTP/SSE、JSON Schema、状态机、超时取消和并发 |
+| 工程特点 | 生态丰富，适合实验和算法调优 | 并发 I/O 方便，`context` 取消传播清晰，部署是单个二进制 |
+| 适用场景 | 快速验证想法 | Agent Runtime、MCP 客户端/服务端、网关、工作流编排 |
+| 能深入的部分 | 容易依赖框架行为 | 并发工具调用、流式中断、Checkpoint 恢复都需要自己实现 |
 
-## 3. 实际目录结构（已落地）
+Go 并不是所有场景都更合适。如果只是做算法实验或快速原型，Python 会更省时间。这个仓库主要面向想理解 Agent 运行时实现细节的读者。
 
-项目采用**多模块隔离**结构：每个阶段都是完全独立的 Go Module（零跨阶段 `import`），便于逐阶段追溯演进差异；`final/` 是整合 Stage 0–6 全部能力的生产服务模块（已引入 7 个业界标准开源库，见 `final/THIRD_PARTY_LIBRARIES.md`）：
+## 3. 目录与模块划分
+
+每个阶段都是独立的 Go Module，不跨目录 import。`final/` 整合 Stage 0–6 的能力，并引入 7 个常用开源库（见 `final/THIRD_PARTY_LIBRARIES.md`）。
 
 ```text
 learn-agent-with-go/
-├── .env.example / .gitignore   # 配置模板与忽略规则（.env 存本地密钥，严禁提交）
-├── README.md / ROADMAP.md      # 全局总览与本设计总纲
-├── docs/                       # 每阶段学习/面试指南（stage-0 ~ stage-6）
+├── .env.example / .gitignore
+├── README.md / ROADMAP.md
+├── docs/                       # 每阶段概念讲解与练习
 ├── stage0/ … stage6/           # 7 个独立模块，各含 cmd/agent 与 internal/
-└── final/                      # 独立模块 learn-agent-with-go/final（cmd/server：-mode=serve|eval）
+└── final/                      # 整合服务，cmd/server：-mode=serve|eval
 ```
 
-各模块 `internal/` 包分层与第 1 节逻辑架构一一对应（每阶段是前一阶段的超集）：
+各阶段 `internal/` 下的包大致对应上面的分层：
 
 ```text
 internal/
@@ -99,29 +105,31 @@ internal/
 ├── mcp/              # Stage 4 MCP Client、stdio/Streamable HTTP 传输
 ├── sandbox/          # Stage 4 路径/命令沙箱与不可信数据边界
 ├── workflow/         # Stage 5 Graph 引擎、Checkpoint CAS、多 Agent 模式
-├── obs/              # Stage 6 OTel Tracing、Prometheus 指标、成本计费
+├── obs/              # Stage 6 Tracing、Prometheus 指标、成本计费
 ├── eval/             # Stage 6 三层评估（入口：cmd/agent -mode=eval）
 └── server/           # Stage 6/final API 路由、SSE 推送、优雅停机
 ```
 
-## 4. 关键技术选型参考
+## 4. 技术选型
 
-| 组件 | 学习期轻量方案 | 生产期演进方案 | 选型理由 |
+教学阶段尽量只用标准库，到了生产环境通常会换成对应的成熟组件：
+
+| 组件 | 教学实现 | 生产环境可选方案 | 说明 |
 | :--- | :--- | :--- | :--- |
-| **LLM 接入** | OpenAI-compatible HTTP/SSE | 多 Provider + 自动 Fallback | 避免强绑定某一家 SDK |
-| **结构化校验** | `encoding/json` + JSON Schema 校验库 | 受限解码（Structured Outputs）+ 重试 | 既依赖模型原生能力，又做服务端兜底 |
-| **关系与状态存储** | SQLite | PostgreSQL | 零依赖快速启动，SQL 语义与生产一致 |
-| **向量检索** | 内存 Slice + 余弦相似度 | `pgvector` / Qdrant | 先手写理解检索原理，再切到数据库 |
-| **可观测性** | 结构化日志（`slog`） | OpenTelemetry + Jaeger/Langfuse + Prometheus | 遵循 GenAI Semantic Conventions |
-| **沙箱隔离** | 允许列表 + `exec.CommandContext` | Docker / gVisor / Firecracker | 区分“学习 Demo”与“不可信执行边界” |
+| LLM 接入 | OpenAI-compatible HTTP/SSE | 多 Provider + 自动 Fallback | 避免绑定某一家 SDK |
+| 结构化校验 | `encoding/json` + 基础 Schema 校验 | 完整 JSON Schema 库 + Structured Outputs | 服务端仍然要做兜底校验 |
+| 状态存储 | 内存实现 | SQLite / PostgreSQL | 先理解读写和并发语义 |
+| 向量检索 | 内存切片 + 余弦相似度 | pgvector / Qdrant | 先手写实现，再替换为数据库 |
+| 可观测性 | 进程内 Span 与指标 | OpenTelemetry + Prometheus | 属性命名可参考 GenAI Semantic Conventions |
+| 沙箱隔离 | 命令白名单 + `exec.CommandContext` | Docker / gVisor / Firecracker | 教学实现不是完整的不可信代码隔离方案 |
 
-## 5. 面试高频系统设计总纲
+## 5. 设计一个生产级 Agent 系统
 
-被问到“**如何从零设计一个生产级 AI Agent 系统？**”时，可以按以下 6 层回答，并直接映射到本项目的 6 个阶段：
+可以从下面六层来考虑，每一层都能在本教程里找到对应实现：
 
-1. **交互与协议层**：SSE 流式输出、TTFT（首字延迟）优化、断开取消（`context` 传播）。
-2. **模型与可靠性层**：统一抽象、重试与退避、限流、主备切换、成本与 Token 计量。
-3. **上下文与记忆层**：系统提示词 + 历史窗口 + RAG + 工具结果裁剪，明确 Token 预算分配。
-4. **执行与工具层**：ReAct 循环、步数与耗时上限、工具 Schema 校验、幂等性、并发执行、人工审批（HITL）。
-5. **编排与容错层**：单 Agent 与多 Agent 边界（不要过度拆分）、DAG/状态机、Checkpoint 断点续跑。
-6. **评估、安全与运维层**：Prompt Injection 防御、最小权限沙箱、Trace 链路追踪、Golden Dataset 回归评估。
+1. 交互与协议层：SSE 流式输出、首字延迟、客户端断开后的 `context` 取消。
+2. 模型与可靠性层：统一接口、重试与退避、限流、主备切换、Token 与成本计量。
+3. 上下文与记忆层：系统提示词、历史窗口、检索结果、工具结果裁剪，以及 Token 预算分配。
+4. 执行与工具层：ReAct 循环、步数与耗时上限、参数校验、幂等、并发执行和人工审批。
+5. 编排与容错层：什么时候用单 Agent，什么时候拆多 Agent，DAG/状态机与 Checkpoint 恢复。
+6. 评估、安全与运维层：提示注入防护、最小权限、Trace 追踪、基于数据集的回归评估。

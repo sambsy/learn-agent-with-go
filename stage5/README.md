@@ -1,94 +1,91 @@
-# Stage 5：多 Agent 协作与有状态工作流编排（独立模块）
+# Stage 5：工作流编排与多 Agent 模式
 
-本目录是一个**完全独立、零跨阶段依赖、零第三方依赖**的 Go Module（`module learn-agent-with-go/stage5`），对应学习指南 [../docs/stage-5-multi-agent-graph.md](../docs/stage-5-multi-agent-graph.md)。
+对应学习指南：[../docs/stage-5-multi-agent-graph.md](../docs/stage-5-multi-agent-graph.md)
 
-## 1. 目录结构与增量说明
+独立的 Go Module（`learn-agent-with-go/stage5`）。在前一阶段的基础上新增 `workflow` 包，实现一个轻量的有状态图引擎。
 
-相对 Stage 4，本模块内置独立的 `config`、`llm`、`memory`、`schema`、`tool`、`agent`、`rag`、`longmem`、`mcp`、`sandbox` 副本（零跨目录 `import`），并新增 `internal/workflow` 包，实现受 Pregel / LangGraph 启发的轻量级有状态图引擎：
+## 目录结构
 
 ```text
 stage5/
-├── go.mod                          # 独立模块 learn-agent-with-go/stage5（go 1.24，零外部依赖）
-├── README.md                       # 本文：实现级技术方案、设计原因与核心知识
-├── cmd/agent/main.go               # CLI：离线演示 Interrupt 挂起 -> 模拟重启 -> CAS Resume 恢复
+├── go.mod
+├── README.md
+├── cmd/agent/main.go               # CLI：演示挂起、模拟重启和 CAS 恢复
 └── internal/
     ├── config/ llm/ memory/ schema/ tool/ agent/ rag/ longmem/ mcp/ sandbox/
     └── workflow/
-        ├── state.go                # JSON 可序列化 State + Reducer（Replace / Append / Merge）
-        ├── checkpoint.go           # Checkpoint 模型 + 乐观锁 CAS CheckpointStore（ErrVersionConflict）
-        ├── graph.go                # StateGraph：Superstep 并行 Fan-out、Interrupt/Resume、MaxSupersteps
-        ├── patterns.go             # 预设模式：Evaluator-Optimizer 与 Supervisor Fan-out/Fan-in
-        └── workflow_test.go        # 并行 Reduce 无竞态、挂起恢复与 CAS 冲突、模式闭环单测
+        ├── state.go                # 可 JSON 序列化的 State 和 Reducer
+        ├── checkpoint.go           # Checkpoint 和带乐观锁的 CheckpointStore
+        ├── graph.go                # StateGraph：并行 Fan-out、Interrupt/Resume、最大超步
+        ├── patterns.go             # Evaluator-Optimizer 和 Supervisor Fan-out/Fan-in
+        └── workflow_test.go
 ```
 
-## 2. 核心架构与执行模型
+## 执行模型
 
 ```mermaid
 flowchart TB
-    Start["Run(thread_id, initState)"] --> Save0["Save Checkpoint (v1)"]
-    Save0 --> Ready["同一 Superstep 就绪节点"]
-    Ready --> FanOut["Fan-out 并行执行<br/>(各持只读 State JSON Snapshot)"]
+    Start["Run(thread_id, initState)"] --> Save0["保存 Checkpoint v1"]
+    Save0 --> Ready["同一 Superstep 的就绪节点"]
+    Ready --> FanOut["并行执行（各自读取 State 快照）"]
     FanOut --> Int{"返回 InterruptError?"}
-    Int -- 是 --> Pause["Save PAUSED Checkpoint<br/>释放 goroutine 与内存"]
-    Pause -. "外部审批到来" .-> Res["Resume(thread_id, expectedVer, delta)<br/>CAS 乐观锁校验"]
+    Int -- 是 --> Pause["保存 PAUSED 状态并返回"]
+    Pause -. "审批完成后" .-> Res["Resume(thread_id, expectedVersion, delta)"]
     Res --> Ready
-    Int -- 否 --> Reduce["串行 Reducer 归并 Delta<br/>(Replace / Append / Merge)"]
-    Reduce --> SaveN["Save Checkpoint (v+1)"]
-    SaveN --> Next{"NextNodes 非空<br/>且 Superstep < Max?"}
+    Int -- 否 --> Reduce["按 Reducer 串行合并 Delta"]
+    Reduce --> SaveN["保存 Checkpoint v+1"]
+    SaveN --> Next{"NextNodes 非空且未超最大超步?"}
     Next -- 是 --> Ready
-    Next -- 否 --> Done["StatusCompleted / Failed"]
+    Next -- 否 --> Done["Completed / Failed"]
 ```
 
-## 3. 详细技术方案与设计原因
+## 实现说明
 
-### 3.1 `Snapshot + Delta + Reducer` 彻底消除并发写竞态（`state.go`、`graph.go`）
-- **方案**：同一 Superstep 内的并行节点接收 `cp.State.Clone()` 生成的只读 JSON 深拷贝快照，执行完毕只返回局部 `delta State`；所有并行 goroutine 退出后，由主循环按确定性顺序串行调用对应字段的 `Reducer`（`Replace` / `Append` / `Merge`）归并。
-- **设计原因**：
-  - Go 中多个 goroutine 并发写入同一个 `map` 会直接触发进程级崩溃 `fatal error: concurrent map writes`（`recover()` 也无法捕获）。
-  - 通过集中式 Reduce，不仅从架构上消除 Data Race（已通过 `go test -race` 验证），还能让 `findings` 等列表在 Fan-in 时按规则合并，避免“后完成者覆盖先完成者”。
-- **放弃的替代方案**：把共享 `State` 塞进 `sync.Mutex` 让节点随意读写（容易死锁、破坏可重放性与节点间上下文隔离）。
+### 快照、Delta 和 Reducer
 
-### 3.2 `InterruptError` + Checkpoint 持久化（拒绝内存阻塞等待）（`graph.go`、`checkpoint.go`）
-- **方案**：需要人工审批（Human-in-the-loop）的节点直接返回 `&InterruptError{Reason, Payload}`；引擎立即保存 `StatusPaused` Checkpoint（记录 `NextNodes` 与当前 `State`）并返回退出，完全释放 goroutine 与内存。后续由 `Resume(ctx, threadID, expectedVersion, resumeDelta)` 从 `CheckpointStore` 加载状态并恢复执行。
-- **设计原因**：如果在内存里开一个 goroutine `<-approvalCh` 傻等几小时，一旦服务发版、Pod 重启或扩缩容，所有待审批状态都会彻底丢失。持久化挂起让任意实例都能接管恢复。
+同一 Superstep 里的节点收到的是 `cp.State.Clone()` 生成的只读副本。节点执行完只返回自己改动的部分，主循环等所有节点结束后，再按固定顺序调用各字段的 Reducer。
 
-### 3.3 乐观锁 CAS（`expectedVersion`）（`checkpoint.go`）
-- **方案**：`CheckpointStore.Save` 强制校验当前存储版本是否等于 `expectedVersion`；不匹配时立即返回 `ErrVersionConflict` 并拒绝写入。
-- **设计原因**：防止用户在前端双击“批准”按钮或网络超时重发，导致两个并发 `Resume` 请求同时推进同一个 `thread_id`（例如重复调用外部付款或发信工具）。
+这样做的直接原因是 Go 不允许并发写同一个 map，触发后是进程级崩溃，`recover` 也捕获不到。用快照加重放的方式可以从结构上避免数据竞争，`go test -race` 也能验证。相比给共享 State 加锁，这种方式更容易重放，节点之间也不会互相看到中间状态。
 
-### 3.4 确定性循环护栏（`MaxSupersteps`）
-- **方案**：图引擎在每次 Superstep 推进前检查 `superstep >= MaxSupersteps`，超限则落盘 `StatusFailed` 并中止。
-- **设计原因**：`Evaluator-Optimizer` 等含环工作流如果遇到苛刻的评估器，可能无限在“生成 → 打回重写”间震荡烧钱，必须设置硬上限。
+### 中断与恢复
 
-### 3.5 两种经典编排模式（`patterns.go`）
-- **`NewEvaluatorOptimizerGraph`**：`generate -> evaluate -> 达标或超轮次结束，否则回环重写`，适用于需要多轮自查润色的开放式生成任务（代码、方案、报告）。
-- **`NewSupervisorFanOutGraph`**：`supervisor -> 多个 worker 并行调研（上下文隔离）-> aggregate`，把每个子 Agent 冗长的中间检索过程隔离开，主节点只接收浓缩后的 `findings`，防止主上下文被瞬间撑爆。
+需要人工审批的节点返回 `&InterruptError{Reason, Payload}`。引擎收到后保存 `StatusPaused` 的 Checkpoint，记录当前 State 和下一批节点，然后返回。这里不会在内存里开 goroutine 等审批，否则服务重启或扩缩容时等待中的流程都会丢。
 
-## 4. 相关核心知识速查
+审批完成后调用 `Resume(ctx, threadID, expectedVersion, resumeDelta)`，从 Checkpoint 加载状态，合并审批结果，再继续执行。
 
-| 知识维度 | 核心概念 / 设计原则 | 在本阶段的落地 |
-| :--- | :--- | :--- |
-| **Workflow vs Multi-Agent** | 流程确定、分支清晰用确定性 **Workflow**；目标开放、需并行独立上下文/角色分工才上 **Multi-Agent**。 | `internal/workflow` 同时支持确定性有向图与 Supervisor 协作模式。 |
-| **Pregel / Superstep 模型** | 计算按离散超步（Superstep）推进：同一步内节点并行读上一帧快照，步末统一归并提交下一帧。 | `StateGraph` 每轮 Fan-out → Barrier 等待 → 串行 Reduce → Save Checkpoint。 |
-| **State 与 Reducer** | 集中定义状态字段的合并语义：`Replace`（标量覆盖）、`Append`（列表累加）、`Merge`（键值合并）。 | `internal/workflow/state.go` 实现可 JSON 序列化的 `State` 与 `Reducer`。 |
-| **上下文隔离** | 子 Agent 若直接共享主 Agent 全量消息历史，会产生大量噪音并击穿 Token 预算。 | Fan-out worker 仅接收所需子任务输入，只回传浓缩 `delta`。 |
-| **持久化挂起 & CAS** | 人工审批必须落盘释放计算资源；恢复时用版本号 `CAS` 防并发重入双执行。 | `InterruptError` + `CheckpointStore.Save(expectedVersion)`。 |
-| **副作用节点幂等** | 从 Checkpoint 崩溃恢复时，非原子节点可能被重试执行；发邮件/扣款等副作用节点需配合业务幂等键。 | `Resume` 从精确版本推进，业务侧应使用 `thread_id + node_name + step` 作为幂等键。 |
+### 乐观锁
 
-## 5. 运行与测试
+`CheckpointStore.Save` 会检查存储中的版本号是否等于传入的 `expectedVersion`，不相等就返回 `ErrVersionConflict`。这样可以防止两个并发 `Resume` 请求同时推进同一个流程，比如用户双击批准按钮或网络重试。
+
+### 最大超步限制
+
+图引擎在推进前检查 `superstep >= MaxSupersteps`，超过后保存 `StatusFailed` 并停止。Evaluator-Optimizer 这类带环的流程如果没有上限，可能一直重复生成和评价。
+
+### 两种编排模式
+
+- `NewEvaluatorOptimizerGraph`：`generate -> evaluate`，不达标就回去重新生成，达标或达到最大轮数后结束。适合代码生成、文案修改这类有评价标准的任务。
+- `NewSupervisorFanOutGraph`：`supervisor -> 多个 worker 并行执行 -> aggregate`。每个 worker 只拿自己需要的输入，只回传精简后的结果，避免主节点的上下文被中间过程占满。
+
+## 运行与测试
 
 ```bash
 cd stage5
 
-# 1. 运行全部单元测试（开启竞态检测）
 go test -race -v ./...
 
-# 2. 离线演示 Checkpoint 挂起与跨实例 CAS 恢复
+# 演示 Checkpoint 挂起和 CAS 恢复
 go run ./cmd/agent
 ```
 
-**单元测试覆盖**：
-- 继承自 Stage 0–4 的全部 39 项单测。
-- `internal/workflow`：并行 Fan-out + `Append` Reducer 零竞态归并、`InterruptError` 挂起与跨实例 `Resume` + `ErrVersionConflict` 并发冲突拦截、`Evaluator-Optimizer` 与 `Supervisor Fan-out/Fan-in` 模式验证。
+## 相关知识点
 
-完整学习资料与面试题见：[../docs/stage-5-multi-agent-graph.md](../docs/stage-5-multi-agent-graph.md)。
+| 主题 | 说明 | 代码位置 |
+| :--- | :--- | :--- |
+| Superstep | 同一批节点并行读取快照，结束后统一合并 | `workflow/graph.go` |
+| State / Reducer | 声明字段的合并方式：替换、追加、合并 map | `workflow/state.go` |
+| Checkpoint | 每个超步保存完整状态和下一批节点 | `workflow/checkpoint.go` |
+| 中断与恢复 | 返回中断信号并退出，之后按 thread_id 恢复 | `workflow/graph.go` |
+| CAS | 版本号不匹配时拒绝保存，防止并发重入 | `workflow/checkpoint.go` |
+| 上下文隔离 | Fan-out worker 只接收子任务输入，只返回精简结果 | `workflow/patterns.go` |
+
+完整概念和练习见：[../docs/stage-5-multi-agent-graph.md](../docs/stage-5-multi-agent-graph.md)。
